@@ -14,10 +14,11 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 from matplotlib.patches import Patch
 
-MODE_ORDER = {"seq": 0, "omp": 1, "mpi+omp": 2}
+MODE_ORDER = {"seq": 0, "omp": 1, "mpi": 2, "mpi+omp": 3}
 MODE_COLORS = {
     "seq": "#4c78a8",
     "omp": "#54a24b",
+    "mpi": "#e45756",
     "mpi+omp": "#f58518",
 }
 RANK_COLORS = {
@@ -46,8 +47,34 @@ def read_top_nodes(top_csv: str) -> list[dict]:
     return rows
 
 
-def plot_top_nodes(top_csv: str, out_png: str) -> None:
+def plot_top_100(top_csv: str, out_png: str) -> None:
     rows = read_top_nodes(top_csv)
+    if not rows:
+        return
+
+    ranks = [r["rank"] for r in rows]
+    values = [r["betweenness"] for r in rows]
+
+    fig, ax = plt.subplots(figsize=(10.5, 5.2))
+    ax.set_axisbelow(True)
+    ax.bar(ranks, values, color="#2b5c8f", width=0.82, alpha=0.85)
+    ax.plot(ranks, values, color="#c92a2a", linewidth=1.4)
+
+    ax.set_xlabel("Ранг узла")
+    ax.set_ylabel("Betweenness Centrality")
+    ax.set_title(f"Распределение центральности по посредничеству для топ-{len(rows)} узлов", pad=12)
+    ax.set_xlim(0, len(rows) + 1)
+    ax.grid(axis="y", linestyle="--", alpha=0.45)
+    ax.spines["top"].set_visible(False)
+    ax.spines["right"].set_visible(False)
+
+    fig.tight_layout()
+    fig.savefig(out_png, dpi=200)
+    plt.close(fig)
+
+
+def plot_top_nodes(top_csv: str, out_png: str) -> None:
+    rows = read_top_nodes(top_csv)[:10]
     if not rows:
         return
 
@@ -174,17 +201,9 @@ def aggregate_runs_detailed(rows: list[dict]) -> tuple[list[dict], float]:
     return agg, seq_time
 
 
-def dataset_title(vertices: int, edges: int, k_val: int) -> str:
-    if vertices == 1070376:
-        name = "FLA (1.07M)"
-    elif vertices == 264346:
-        name = "NY (264K)"
-    else:
-        name = f"V={vertices}"
-    return f"{name}, K = {k_val}, V = {vertices}, E = {edges}"
-
-
 def make_bar_label(row: dict) -> str:
+    if row["mode"] == "mpi":
+        return f"mpi\nr={row['mpi_ranks']}\n({row['total_threads']}p)"
     return f"{row['mode']}\nr={row['mpi_ranks']}, t={row['omp_threads']}\n({row['total_threads']}p)"
 
 
@@ -236,8 +255,8 @@ def plot_scaling_and_speedup(
         )
     ax_t.set_xticks(range(len(rows)))
     ax_t.set_xticklabels(labels, fontsize=8.2)
-    ax_t.set_ylabel("Время вычислений (медиана), с")
-    ax_t.set_title("Время выполнения (compute_sec)", pad=10)
+    ax_t.set_ylabel("Время вычислений, с")
+    ax_t.set_title("Время выполнения", pad=10)
     ax_t.set_ylim(0, max_y_t * 1.18)
     ax_t.grid(axis="y", linestyle="--", alpha=0.45)
     ax_t.spines["top"].set_visible(False)
@@ -264,8 +283,8 @@ def plot_scaling_and_speedup(
     ax_s.axhline(1.0, color="#4a5568", linestyle=":", linewidth=1.1)
     ax_s.set_xticks(range(len(rows)))
     ax_s.set_xticklabels(labels, fontsize=8.2)
-    ax_s.set_ylabel("Ускорение (T_seq / T)")
-    ax_s.set_title(f"Ускорение относительно seq ({seq_time:.3f} с)", pad=10)
+    ax_s.set_ylabel("Ускорение")
+    ax_s.set_title("Ускорение относительно seq", pad=10)
     ax_s.set_ylim(0, max_y_s * 1.18)
     ax_s.grid(axis="y", linestyle="--", alpha=0.45)
     ax_s.spines["top"].set_visible(False)
@@ -273,7 +292,7 @@ def plot_scaling_and_speedup(
 
     legend_handles = [
         Patch(facecolor=MODE_COLORS[m], edgecolor="#2d3748", label=m)
-        for m in ("seq", "omp", "mpi+omp")
+        for m in ("seq", "omp", "mpi", "mpi+omp")
         if any(r["mode"] == m for r in rows)
     ]
     fig.legend(
@@ -285,12 +304,39 @@ def plot_scaling_and_speedup(
         fontsize=9.5,
     )
 
-    info = dataset_title(rows[0]["vertices"], rows[0]["edges"], rows[0]["k"])
     suffix_str = f" — {title_suffix}" if title_suffix else ""
-    fig.suptitle(f"Масштабирование алгоритма Брандеса ({info}){suffix_str}", y=0.935, fontsize=11.5, fontweight="bold")
+    fig.suptitle(
+        f"Масштабирование алгоритма Брандеса{suffix_str}",
+        y=0.935,
+        fontsize=11.5,
+        fontweight="bold",
+    )
     fig.tight_layout(rect=[0.0, 0.0, 1.0, 0.88])
     fig.savefig(out_png, dpi=200)
     plt.close(fig)
+
+
+def plot_scaling_mpi_only(rows: list[dict], seq_time: float, out_dir: str) -> None:
+    mpi_rows = [r for r in rows if r["mode"] == "mpi"]
+    if not mpi_rows:
+        return
+
+    seq_rows = [r for r in rows if r["mode"] == "seq" and r["mpi_ranks"] == 1 and r["omp_threads"] == 1]
+    subset = seq_rows + mpi_rows
+    subset.sort(
+        key=lambda r: (
+            MODE_ORDER.get(r["mode"], 99),
+            r["mpi_ranks"],
+            r["omp_threads"],
+        )
+    )
+
+    plot_scaling_and_speedup(
+        subset,
+        seq_time,
+        os.path.join(out_dir, "scaling_speedup_mpi.png"),
+        title_suffix="чистый MPI (без OpenMP)",
+    )
 
 
 def plot_scaling_by_omp_threads(rows: list[dict], seq_time: float, out_dir: str) -> None:
@@ -323,15 +369,18 @@ def plot_scaling_by_omp_threads(rows: list[dict], seq_time: float, out_dir: str)
 
 
 def plot_thread_analysis(rows: list[dict], out_png: str) -> None:
-    fig, ax = plt.subplots(figsize=(8.6, 5.8))
-
     series: dict[tuple[str, int], list[dict]] = {}
     for r in rows:
-        if r["mode"] == "seq":
+        if r["mode"] in ("seq", "mpi"):
             continue
         series.setdefault((r["mode"], r["mpi_ranks"]), []).append(r)
 
-    all_t_vals = sorted({r["omp_threads"] for r in rows})
+    if not series:
+        return
+
+    fig, ax = plt.subplots(figsize=(8.6, 5.8))
+
+    all_t_vals = sorted({r["omp_threads"] for items in series.values() for r in items})
     for (mode, ranks), items in sorted(series.items(), key=lambda kv: (kv[0][1], kv[0][0])):
         items.sort(key=lambda x: x["omp_threads"])
         ts = [x["omp_threads"] for x in items]
@@ -356,10 +405,9 @@ def plot_thread_analysis(rows: list[dict], out_png: str) -> None:
             )
 
     ax.set_xticks(all_t_vals)
-    ax.set_xlabel("Число потоков OpenMP на один MPI-ранг (t)")
+    ax.set_xlabel("Число потоков OpenMP на один MPI-ранг")
     ax.set_ylabel("Медианное время вычислений, с")
-    info = dataset_title(rows[0]["vertices"], rows[0]["edges"], rows[0]["k"])
-    ax.set_title(f"Влияние числа потоков OpenMP внутри узла ({info})", pad=12)
+    ax.set_title("Влияние числа потоков OpenMP внутри узла", pad=12)
     ax.grid(True, linestyle="--", alpha=0.45)
     ax.legend(loc="best", fontsize=8.8)
     ax.spines["top"].set_visible(False)
@@ -394,6 +442,7 @@ def read_trace(trace_csv: str) -> list[dict]:
 
 
 def compute_thread_breakdown(trace_rows: list[dict]) -> tuple[list[dict], float]:
+    mode = trace_rows[0]["mode"]
     mpi_ranks = trace_rows[0]["mpi_ranks"]
     omp_threads = trace_rows[0]["omp_threads"]
     total_time = max(
@@ -429,7 +478,7 @@ def compute_thread_breakdown(trace_rows: list[dict]) -> tuple[list[dict], float]
 
         stats.append(
             {
-                "label": f"R{rank}-T{tid}",
+                "label": f"R{rank}" if mode == "mpi" else f"R{rank}-T{tid}",
                 "sources": len(items),
                 "init_sec": init_sec,
                 "work_sec": work_sec,
@@ -445,6 +494,7 @@ def compute_thread_breakdown(trace_rows: list[dict]) -> tuple[list[dict], float]
 def plot_thread_balance(trace_rows: list[dict], out_png: str) -> None:
     stats, total_time = compute_thread_breakdown(trace_rows)
     meta = trace_rows[0]
+    is_mpi_only = meta["mode"] == "mpi"
     labels = [s["label"] for s in stats]
     x = list(range(len(stats)))
 
@@ -465,10 +515,10 @@ def plot_thread_balance(trace_rows: list[dict], out_png: str) -> None:
     b_gap = [bw + g for bw, g in zip(b_work, gaps)]
 
     ax1.set_axisbelow(True)
-    ax1.bar(x, inits, color="#a0aec0", edgecolor="#2d3748", linewidth=0.5, label="Старт + аллокация буферов (init)")
-    ax1.bar(x, works, bottom=b_init, color="#54a24b", edgecolor="#2d3748", linewidth=0.5, label="Полезная работа (work)")
-    ax1.bar(x, gaps, bottom=b_work, color="#ecc94b", edgecolor="#2d3748", linewidth=0.5, label="Паузы диспетчера (gap)")
-    ax1.bar(x, tails, bottom=b_gap, color="#fc8181", edgecolor="#2d3748", linewidth=0.5, label="Простой в хвосте + редукция (tail)")
+    ax1.bar(x, inits, color="#a0aec0", edgecolor="#2d3748", linewidth=0.5)
+    ax1.bar(x, works, bottom=b_init, color="#54a24b", edgecolor="#2d3748", linewidth=0.5)
+    ax1.bar(x, gaps, bottom=b_work, color="#ecc94b", edgecolor="#2d3748", linewidth=0.5)
+    ax1.bar(x, tails, bottom=b_gap, color="#fc8181", edgecolor="#2d3748", linewidth=0.5)
 
     for idx, s in enumerate(stats):
         ax1.text(idx, total_time * 1.015, f"{s['util_pct']:.0f}%", ha="center", va="bottom", fontsize=8.0, fontweight="bold")
@@ -477,16 +527,16 @@ def plot_thread_balance(trace_rows: list[dict], out_png: str) -> None:
     ax1.set_xticklabels(labels, rotation=35 if len(stats) > 8 else 0, fontsize=8.3)
     ax1.set_ylabel("Время, с")
     ax1.set_ylim(0, total_time * 1.16)
-    ax1.set_title(f"Разложение времени по потокам (дисбаланс = {imbalance:.3f})", pad=10)
+    entity_gen = "процессам" if is_mpi_only else "потокам"
+    ax1.set_title(f"Разложение времени по {entity_gen} (дисбаланс = {imbalance:.3f})", pad=10)
     ax1.grid(axis="y", linestyle="--", alpha=0.45)
-    ax1.legend(loc="lower right", fontsize=8.0, framealpha=0.92)
     ax1.spines["top"].set_visible(False)
     ax1.spines["right"].set_visible(False)
 
     ax2.set_axisbelow(True)
     bars2 = ax2.bar(x, sources, color="#4c78a8", edgecolor="#2d3748", linewidth=0.6)
     ideal_k = meta["k"] / len(stats) if stats else 0.0
-    ax2.axhline(ideal_k, color="#c53030", linestyle="--", linewidth=1.2, label=f"Равномерно: {ideal_k:.1f} ист./поток")
+    ax2.axhline(ideal_k, color="#c53030", linestyle="--", linewidth=1.2)
     max_s = max(sources) if sources else 1
     for idx, bar in enumerate(bars2):
         ax2.text(
@@ -500,16 +550,15 @@ def plot_thread_balance(trace_rows: list[dict], out_png: str) -> None:
 
     ax2.set_xticks(x)
     ax2.set_xticklabels(labels, rotation=35 if len(stats) > 8 else 0, fontsize=8.3)
-    ax2.set_ylabel("Число обработанных источников K")
+    ax2.set_ylabel("Число обработанных источников")
     ax2.set_ylim(0, max_s * 1.24)
-    ax2.set_title("Распределение источников (и среднее время на 1 источник)", pad=10)
+    ax2.set_title("Распределение источников и среднее время на источник", pad=10)
     ax2.grid(axis="y", linestyle="--", alpha=0.45)
-    ax2.legend(loc="upper right", fontsize=8.5)
     ax2.spines["top"].set_visible(False)
     ax2.spines["right"].set_visible(False)
 
     fig.suptitle(
-        f"Балансировка нагрузки потоков ({meta['mode']}, r={meta['mpi_ranks']}, t={meta['omp_threads']}, K={meta['k']})",
+        "Балансировка нагрузки процессов MPI" if is_mpi_only else "Балансировка нагрузки потоков",
         y=0.985,
         fontsize=12,
         fontweight="bold",
@@ -544,6 +593,7 @@ def main() -> None:
 
     if args.top_csv and os.path.exists(args.top_csv):
         plot_top_nodes(args.top_csv, os.path.join(args.out_dir, "top_intersections.png"))
+        plot_top_100(args.top_csv, os.path.join(args.out_dir, "top_intersections_100.png"))
 
     if args.runs_csv and os.path.exists(args.runs_csv):
         all_rows = read_runs(args.runs_csv)
@@ -556,6 +606,7 @@ def main() -> None:
                 sys.exit(1)
 
             plot_scaling_and_speedup(agg, seq_time, os.path.join(args.out_dir, "scaling_speedup.png"))
+            plot_scaling_mpi_only(agg, seq_time, args.out_dir)
             plot_scaling_by_omp_threads(agg, seq_time, args.out_dir)
             plot_thread_analysis(agg, os.path.join(args.out_dir, "thread_analysis.png"))
 

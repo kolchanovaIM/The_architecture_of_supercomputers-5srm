@@ -1,6 +1,6 @@
 #include "brandes_core.h"
 
-#include <omp.h>
+#include <omp.h> /* [OMP] подключение OpenMP */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -32,8 +32,8 @@ int main(int argc, char **argv) {
         k_sources = g.n;
     }
 
-    double *bc = (double *)xcalloc((size_t)g.n, sizeof(double));
-    int omp_threads = 1;
+    float *bc = (float *)xcalloc((size_t)g.n, sizeof(float));
+    memset(bc, 0, (size_t)g.n * sizeof(float));
 
     int *tr_rank = NULL;
     int *tr_tid = NULL;
@@ -48,25 +48,49 @@ int main(int argc, char **argv) {
         tr_end = (double *)xcalloc((size_t)k_sources, sizeof(double));
     }
 
-    double t_comp_start = now_sec();
+    /* [OMP] буфер указателей на локальные массивы потоков */
+    int omp_threads = 1;
+    int max_threads = omp_get_max_threads();
+    if (max_threads < 1) {
+        max_threads = 1;
+    }
+    float **all_local_bc = (float **)xcalloc((size_t)max_threads, sizeof(float *));
 
+    double t_comp_start = 0.0;
+    double t_comp_end = 0.0;
+
+    /* [OMP] параллельный регион: у каждого потока свой ws и локальный буфер;
+       поток 0 использует bc напрямую, поэтому при OMP_NUM_THREADS=1 нет лишних
+       аллокаций и копирований относительно brandes_seq.c */
 #pragma omp parallel
     {
-        BrandesWorkspace local_ws;
-        workspace_init(&local_ws, g.n, g.m);
-        double *local_bc = (double *)xcalloc((size_t)g.n, sizeof(double));
         int tid = omp_get_thread_num();
+        int nthreads = omp_get_num_threads();
 
-#pragma omp single
-        {
-            omp_threads = omp_get_num_threads();
+        BrandesWorkspace ws;
+        workspace_init(&ws, g.n, g.m);
+        workspace_warmup(&ws, g.n);
+
+        float *local_bc = (tid == 0) ? bc : (float *)xcalloc((size_t)g.n, sizeof(float));
+        if (tid != 0) {
+            memset(local_bc, 0, (size_t)g.n * sizeof(float));
         }
+        all_local_bc[tid] = local_bc;
 
+#pragma omp barrier
+#pragma omp master
+        {
+            omp_threads = nthreads;
+            t_comp_start = now_sec();
+        }
+#pragma omp barrier
+
+        /* [OMP] динамическое распределение стартовых вершин между потоками */
 #pragma omp for schedule(dynamic, 1)
         for (int32_t idx = 0; idx < k_sources; idx++) {
             int32_t s = (int32_t)(((int64_t)idx * g.n) / k_sources);
             double ts0 = enable_trace ? (now_sec() - t_comp_start) : 0.0;
-            brandes_single_source(&g, &local_ws, s, local_bc);
+            brandes_single_source(&g, &ws, s, local_bc);
             if (enable_trace) {
                 double ts1 = now_sec() - t_comp_start;
                 tr_rank[idx] = 0;
@@ -77,18 +101,31 @@ int main(int argc, char **argv) {
             }
         }
 
-#pragma omp critical
-        {
+        /* [OMP] параллельная редукция в bc (пропускается при OMP_NUM_THREADS=1) */
+        if (nthreads > 1) {
+#pragma omp for schedule(static)
             for (int32_t v = 0; v < g.n; v++) {
-                bc[v] += local_bc[v];
+                float sum = bc[v];
+                for (int t = 1; t < nthreads; t++) {
+                    sum += all_local_bc[t][v];
+                }
+                bc[v] = sum;
             }
         }
 
-        free(local_bc);
-        workspace_free(&local_ws);
+#pragma omp master
+        {
+            t_comp_end = now_sec();
+        }
+#pragma omp barrier
+
+        if (tid != 0) {
+            free(local_bc);
+        }
+        workspace_free(&ws);
     }
 
-    double t_comp_end = now_sec();
+    free(all_local_bc);
     double compute_sec = t_comp_end - t_comp_start;
 
     if (enable_trace) {

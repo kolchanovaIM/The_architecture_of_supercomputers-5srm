@@ -2,6 +2,7 @@
 
 #include <errno.h>
 #include <inttypes.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -27,6 +28,16 @@ void *xcalloc(size_t count, size_t size) {
     void *p = calloc(count ? count : 1, size ? size : 1);
     if (!p) {
         fprintf(stderr, "Ошибка выделения памяти (%zu x %zu байт)\n", count, size);
+        exit(EXIT_FAILURE);
+    }
+    return p;
+}
+
+void *xaligned_alloc64(size_t bytes) {
+    void *p = NULL;
+    size_t sz = bytes ? bytes : 64;
+    if (posix_memalign(&p, 64, sz) != 0 || !p) {
+        fprintf(stderr, "Ошибка выровненного выделения памяти (%zu байт)\n", bytes);
         exit(EXIT_FAILURE);
     }
     return p;
@@ -125,148 +136,193 @@ void free_csr(CSRGraph *g) {
     free(g->row_ptr);
     free(g->col_idx);
     free(g->weight);
+    g->row_ptr = NULL;
+    g->col_idx = NULL;
+    g->weight = NULL;
+    g->n = 0;
+    g->m = 0;
 }
 
 void workspace_init(BrandesWorkspace *ws, int32_t n, int32_t m) {
-    ws->dist = (uint64_t *)xmalloc((size_t)n * sizeof(uint64_t));
-    ws->sigma = (double *)xmalloc((size_t)n * sizeof(double));
-    ws->delta = (double *)xmalloc((size_t)n * sizeof(double));
-    ws->stack = (int32_t *)xmalloc((size_t)n * sizeof(int32_t));
-    ws->pred_head = (int32_t *)xmalloc((size_t)n * sizeof(int32_t));
-    ws->pred_node = (int32_t *)xmalloc((size_t)m * sizeof(int32_t));
-    ws->pred_next = (int32_t *)xmalloc((size_t)m * sizeof(int32_t));
-    ws->heap.nodes = (int32_t *)xmalloc((size_t)n * sizeof(int32_t));
-    ws->heap.pos = (int32_t *)xmalloc((size_t)n * sizeof(int32_t));
+    size_t pred_cap = (size_t)(m > n ? m : n);
+    ws->vstate = (VertexState *)xaligned_alloc64((size_t)n * sizeof(VertexState));
+    ws->stack = (int32_t *)xaligned_alloc64((size_t)n * sizeof(int32_t));
+    ws->preds = (PredEdge *)xaligned_alloc64(pred_cap * sizeof(PredEdge));
+    ws->heap.items = (HeapItem *)xaligned_alloc64((size_t)n * sizeof(HeapItem));
+    ws->epoch = 0;
+    ws->heap.size = 0;
+    memset(ws->vstate, 0, (size_t)n * sizeof(VertexState));
+}
+
+void workspace_warmup(BrandesWorkspace *ws, int32_t n) {
+    memset(ws->vstate, 0, (size_t)n * sizeof(VertexState));
+    memset(ws->stack, 0, (size_t)n * sizeof(int32_t));
+    memset(ws->preds, 0, (size_t)n * sizeof(PredEdge));
+    ws->epoch = 0;
     ws->heap.size = 0;
 }
 
 void workspace_free(BrandesWorkspace *ws) {
-    free(ws->dist);
-    free(ws->sigma);
-    free(ws->delta);
+    free(ws->vstate);
     free(ws->stack);
-    free(ws->pred_head);
-    free(ws->pred_node);
-    free(ws->pred_next);
-    free(ws->heap.nodes);
-    free(ws->heap.pos);
+    free(ws->preds);
+    free(ws->heap.items);
+    ws->vstate = NULL;
+    ws->stack = NULL;
+    ws->preds = NULL;
+    ws->heap.items = NULL;
+    ws->heap.size = 0;
 }
 
-static inline void heap_sift_up(MinHeap *h, const uint64_t *dist, int32_t idx) {
-    int32_t v = h->nodes[idx];
-    uint64_t dv = dist[v];
+static inline void heap_sift_up(MinHeap *h, VertexState *vstate, int32_t idx) {
+    HeapItem item = h->items[idx];
     while (idx > 0) {
-        int32_t parent = (idx - 1) >> 1;
-        int32_t pv = h->nodes[parent];
-        if (dist[pv] <= dv) {
+        int32_t parent = (idx - 1) >> 2;
+        if (h->items[parent].dist <= item.dist) {
             break;
         }
-        h->nodes[idx] = pv;
-        h->pos[pv] = idx;
+        h->items[idx] = h->items[parent];
+        vstate[h->items[idx].node].heap_pos = idx;
         idx = parent;
     }
-    h->nodes[idx] = v;
-    h->pos[v] = idx;
+    h->items[idx] = item;
+    vstate[item.node].heap_pos = idx;
 }
 
-static inline void heap_sift_down(MinHeap *h, const uint64_t *dist, int32_t idx) {
-    int32_t v = h->nodes[idx];
-    uint64_t dv = dist[v];
-    int32_t half = h->size >> 1;
-    while (idx < half) {
-        int32_t left = (idx << 1) + 1;
-        int32_t right = left + 1;
-        int32_t best = left;
-        if (right < h->size && dist[h->nodes[right]] < dist[h->nodes[left]]) {
-            best = right;
-        }
-        int32_t bv = h->nodes[best];
-        if (dv <= dist[bv]) {
+static inline void heap_sift_down(MinHeap *h, VertexState *vstate, int32_t idx) {
+    HeapItem item = h->items[idx];
+    const int32_t size = h->size;
+    for (;;) {
+        int32_t c0 = (idx << 2) + 1;
+        if (c0 >= size) {
             break;
         }
-        h->nodes[idx] = bv;
-        h->pos[bv] = idx;
+        int32_t best = c0;
+        uint32_t best_dist = h->items[c0].dist;
+        int32_t c_end = c0 + 4;
+        if (c_end > size) {
+            c_end = size;
+        }
+        for (int32_t c = c0 + 1; c < c_end; c++) {
+            uint32_t d = h->items[c].dist;
+            if (d < best_dist) {
+                best_dist = d;
+                best = c;
+            }
+        }
+        if (item.dist <= best_dist) {
+            break;
+        }
+        h->items[idx] = h->items[best];
+        vstate[h->items[idx].node].heap_pos = idx;
         idx = best;
     }
-    h->nodes[idx] = v;
-    h->pos[v] = idx;
+    h->items[idx] = item;
+    vstate[item.node].heap_pos = idx;
 }
 
-static inline void heap_push_or_decrease(MinHeap *h, const uint64_t *dist, int32_t v) {
-    if (h->pos[v] == -1) {
-        int32_t idx = h->size++;
-        h->nodes[idx] = v;
-        h->pos[v] = idx;
-        heap_sift_up(h, dist, idx);
+static inline void heap_push_or_decrease(MinHeap *h, VertexState *vstate, int32_t v, uint32_t dv) {
+    int32_t p = vstate[v].heap_pos;
+    if (p == -1) {
+        p = h->size++;
+        h->items[p].node = v;
+        h->items[p].dist = dv;
+        vstate[v].heap_pos = p;
     } else {
-        heap_sift_up(h, dist, h->pos[v]);
+        h->items[p].dist = dv;
     }
+    heap_sift_up(h, vstate, p);
 }
 
-static inline int32_t heap_pop(MinHeap *h, const uint64_t *dist) {
-    int32_t top = h->nodes[0];
-    h->pos[top] = -1;
+static inline HeapItem heap_pop(MinHeap *h, VertexState *vstate) {
+    HeapItem top = h->items[0];
+    vstate[top.node].heap_pos = -1;
     h->size--;
     if (h->size > 0) {
-        int32_t last = h->nodes[h->size];
-        h->nodes[0] = last;
-        h->pos[last] = 0;
-        heap_sift_down(h, dist, 0);
+        h->items[0] = h->items[h->size];
+        vstate[h->items[0].node].heap_pos = 0;
+        heap_sift_down(h, vstate, 0);
     }
     return top;
 }
 
-void brandes_single_source(const CSRGraph *g, BrandesWorkspace *ws, int32_t s, double *bc_local) {
+static inline VertexState *touch_vertex(VertexState *vstate, int32_t v, uint16_t epoch) {
+    VertexState *st = &vstate[v];
+    if (st->seen != epoch) {
+        st->seen = epoch;
+        st->dist = UINT32_MAX;
+        st->sigma = 0.0;
+        st->delta = 0.0;
+        st->pred_head = -1;
+        st->heap_pos = -1;
+    }
+    return st;
+}
+
+void brandes_single_source(const CSRGraph *g, BrandesWorkspace *ws, int32_t s, float *bc_local) {
     const int32_t n = g->n;
-    uint64_t *dist = ws->dist;
-    double *sigma = ws->sigma;
-    double *delta = ws->delta;
+    if (s < 0 || s >= n) {
+        return;
+    }
+
+    VertexState *vstate = ws->vstate;
     int32_t *stack = ws->stack;
-    int32_t *pred_head = ws->pred_head;
-    int32_t *pred_node = ws->pred_node;
-    int32_t *pred_next = ws->pred_next;
+    PredEdge *preds = ws->preds;
     MinHeap *heap = &ws->heap;
 
-    for (int32_t v = 0; v < n; v++) {
-        dist[v] = UINT64_MAX;
-        sigma[v] = 0.0;
-        delta[v] = 0.0;
-        pred_head[v] = -1;
-        heap->pos[v] = -1;
+    ws->epoch++;
+    if (ws->epoch == 0) {
+        for (int32_t i = 0; i < n; i++) {
+            vstate[i].seen = 0;
+        }
+        ws->epoch = 1;
     }
-    heap->size = 0;
+    const uint16_t epoch = ws->epoch;
 
+    heap->size = 0;
     int32_t stack_top = 0;
     int32_t pred_top = 0;
 
-    dist[s] = 0;
-    sigma[s] = 1.0;
-    heap_push_or_decrease(heap, dist, s);
+    VertexState *st_s = touch_vertex(vstate, s, epoch);
+    st_s->dist = 0;
+    st_s->sigma = 1.0;
+    heap_push_or_decrease(heap, vstate, s, 0);
 
     while (heap->size > 0) {
-        int32_t v = heap_pop(heap, dist);
+        HeapItem cur = heap_pop(heap, vstate);
+        int32_t v = cur.node;
+        uint32_t dv = cur.dist;
+        double sigma_v = vstate[v].sigma;
         stack[stack_top++] = v;
-        uint64_t dv = dist[v];
 
         int32_t start = g->row_ptr[v];
         int32_t end = g->row_ptr[v + 1];
         for (int32_t e = start; e < end; e++) {
             int32_t w = g->col_idx[e];
-            uint64_t nd = dv + (uint64_t)g->weight[e];
+            uint64_t nd64 = (uint64_t)dv + (uint64_t)g->weight[e];
+            if (nd64 >= (uint64_t)UINT32_MAX) {
+                fprintf(stderr, "Ошибка: переполнение uint32_t в dist (узел %" PRId32 ", dist=%" PRIu64 ")\n",
+                        w + 1, nd64);
+                exit(EXIT_FAILURE);
+            }
+            uint32_t nd = (uint32_t)nd64;
 
-            if (nd < dist[w]) {
-                dist[w] = nd;
-                sigma[w] = sigma[v];
-                pred_head[w] = pred_top;
-                pred_node[pred_top] = v;
-                pred_next[pred_top] = -1;
+            VertexState *st_w = touch_vertex(vstate, w, epoch);
+            uint32_t dw = st_w->dist;
+
+            if (nd < dw) {
+                st_w->dist = nd;
+                st_w->sigma = sigma_v;
+                st_w->pred_head = pred_top;
+                preds[pred_top].node = v;
+                preds[pred_top].next = -1;
                 pred_top++;
-                heap_push_or_decrease(heap, dist, w);
-            } else if (nd == dist[w]) {
-                sigma[w] += sigma[v];
-                pred_node[pred_top] = v;
-                pred_next[pred_top] = pred_head[w];
-                pred_head[w] = pred_top;
+                heap_push_or_decrease(heap, vstate, w, nd);
+            } else if (nd == dw) {
+                st_w->sigma += sigma_v;
+                preds[pred_top].node = v;
+                preds[pred_top].next = st_w->pred_head;
+                st_w->pred_head = pred_top;
                 pred_top++;
             }
         }
@@ -274,13 +330,25 @@ void brandes_single_source(const CSRGraph *g, BrandesWorkspace *ws, int32_t s, d
 
     while (stack_top > 0) {
         int32_t w = stack[--stack_top];
-        double coeff = (1.0 + delta[w]) / sigma[w];
-        for (int32_t p = pred_head[w]; p != -1; p = pred_next[p]) {
-            int32_t v = pred_node[p];
-            delta[v] += sigma[v] * coeff;
+        VertexState *st_w = &vstate[w];
+        double sw = st_w->sigma;
+        double dw = st_w->delta;
+        double coeff = (sw > 0.0 && isfinite(sw) && isfinite(dw))
+                           ? ((1.0 + dw) / sw)
+                           : 0.0;
+        if (!isfinite(coeff)) {
+            coeff = 0.0;
         }
-        if (w != s) {
-            bc_local[w] += delta[w];
+        for (int32_t p = st_w->pred_head; p != -1; p = preds[p].next) {
+            int32_t v = preds[p].node;
+            VertexState *st_v = &vstate[v];
+            double contrib = st_v->sigma * coeff;
+            if (isfinite(contrib)) {
+                st_v->delta += contrib;
+            }
+        }
+        if (w != s && isfinite(dw)) {
+            bc_local[w] += (float)dw;
         }
     }
 }
@@ -379,20 +447,24 @@ void write_trace_csv(const char *csv_path, const char *mode,
     fclose(fp);
 }
 
-void report_top_and_save(const CSRGraph *g, const double *bc,
+void report_top_and_save(const CSRGraph *g, const float *bc,
                          const char *mode_name, int32_t k_sources,
                          int mpi_ranks, int omp_threads,
                          double load_sec, double compute_sec,
                          const char *top_csv, const char *runs_csv) {
     double checksum = 0.0;
-    TopNode top10[10];
-    for (int i = 0; i < 10; i++) {
-        top10[i].id = -1;
-        top10[i].value = -1.0;
+    const int TOP_N = 100;
+    TopNode top[100];
+    for (int i = 0; i < TOP_N; i++) {
+        top[i].id = -1;
+        top[i].value = -1.0;
     }
 
     for (int32_t v = 0; v < g->n; v++) {
-        double val = bc[v];
+        double val = (double)bc[v];
+        if (!isfinite(val)) {
+            val = 0.0;
+        }
         checksum += val;
 
         int32_t out_deg = g->row_ptr[v + 1] - g->row_ptr[v];
@@ -400,29 +472,28 @@ void report_top_and_save(const CSRGraph *g, const double *bc,
             continue;
         }
 
-        if (val > top10[9].value) {
-            int pos = 9;
-            while (pos > 0 && val > top10[pos - 1].value) {
-                top10[pos] = top10[pos - 1];
+        if (val > top[TOP_N - 1].value) {
+            int pos = TOP_N - 1;
+            while (pos > 0 && val > top[pos - 1].value) {
+                top[pos] = top[pos - 1];
                 pos--;
             }
-            top10[pos].id = v;
-            top10[pos].value = val;
+            top[pos].id = v;
+            top[pos].value = val;
         }
     }
-
     printf("mode=%s,vertices=%" PRId32 ",edges=%" PRId32 ",k=%" PRId32
            ",mpi_ranks=%d,omp_threads=%d,load_sec=%.6f,compute_sec=%.6f,checksum=%.6f\n",
            mode_name, g->n, g->m, k_sources, mpi_ranks, omp_threads,
            load_sec, compute_sec, checksum);
 
     printf("TOP-10 critical intersections (out_deg >= 3, 1-based DIMACS ID):\n");
-    for (int i = 0; i < 10 && top10[i].id != -1; i++) {
-        printf("%2d. node=%" PRId32 " bc=%.6f\n", i + 1, top10[i].id + 1, top10[i].value);
+    for (int i = 0; i < 10 && top[i].id != -1; i++) {
+        printf("%2d. node=%" PRId32 " bc=%.6f\n", i + 1, top[i].id + 1, top[i].value);
     }
 
     if (top_csv != NULL) {
-        write_top_nodes_csv(top_csv, top10, 10);
+        write_top_nodes_csv(top_csv, top, TOP_N);
     }
     if (runs_csv != NULL) {
         append_run_csv(runs_csv, mode_name, g->n, g->m, k_sources,

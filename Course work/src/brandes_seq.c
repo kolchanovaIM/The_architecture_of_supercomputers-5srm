@@ -31,9 +31,8 @@ int main(int argc, char **argv) {
         k_sources = g.n;
     }
 
-    double *bc = (double *)xcalloc((size_t)g.n, sizeof(double));
-    BrandesWorkspace ws;
-    workspace_init(&ws, g.n, g.m);
+    float *bc = (float *)xcalloc((size_t)g.n, sizeof(float));
+    memset(bc, 0, (size_t)g.n * sizeof(float));
 
     int *tr_rank = NULL;
     int *tr_tid = NULL;
@@ -48,7 +47,12 @@ int main(int argc, char **argv) {
         tr_end = (double *)xcalloc((size_t)k_sources, sizeof(double));
     }
 
+    BrandesWorkspace ws;
+    workspace_init(&ws, g.n, g.m);
+    workspace_warmup(&ws, g.n);
+
     double t_comp_start = now_sec();
+
     for (int32_t idx = 0; idx < k_sources; idx++) {
         int32_t s = (int32_t)(((int64_t)idx * g.n) / k_sources);
         double ts0 = enable_trace ? (now_sec() - t_comp_start) : 0.0;
@@ -62,7 +66,10 @@ int main(int argc, char **argv) {
             tr_end[idx] = ts1;
         }
     }
+
     double t_comp_end = now_sec();
+    workspace_free(&ws);
+
     double compute_sec = t_comp_end - t_comp_start;
 
     if (enable_trace) {
@@ -79,7 +86,6 @@ int main(int argc, char **argv) {
                         t_load_end - t_load_start, compute_sec,
                         top_csv, runs_csv);
 
-    workspace_free(&ws);
     free(bc);
     free_csr(&g);
     return EXIT_SUCCESS;
