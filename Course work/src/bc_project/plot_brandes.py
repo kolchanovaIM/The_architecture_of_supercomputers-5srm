@@ -55,6 +55,13 @@ def plot_top_100(top_csv: str, out_png: str) -> None:
     ranks = [r["rank"] for r in rows]
     values = [r["betweenness"] for r in rows]
 
+    v_min = min(values)
+    v_max = max(values)
+    span = v_max - v_min
+    pad = span * 0.15 if span > 0 else max(abs(v_max) * 0.01, 1.0)
+    y_min = max(0.0, v_min - pad)
+    y_max = v_max + pad
+
     fig, ax = plt.subplots(figsize=(10.5, 5.2))
     ax.set_axisbelow(True)
     ax.bar(ranks, values, color="#2b5c8f", width=0.82, alpha=0.85)
@@ -64,6 +71,8 @@ def plot_top_100(top_csv: str, out_png: str) -> None:
     ax.set_ylabel("Betweenness Centrality")
     ax.set_title(f"Распределение центральности по посредничеству для топ-{len(rows)} узлов", pad=12)
     ax.set_xlim(0, len(rows) + 1)
+    ax.set_ylim(y_min, y_max)
+    ax.ticklabel_format(axis="y", style="sci", scilimits=(0, 0), useOffset=False)
     ax.grid(axis="y", linestyle="--", alpha=0.45)
     ax.spines["top"].set_visible(False)
     ax.spines["right"].set_visible(False)
@@ -71,7 +80,6 @@ def plot_top_100(top_csv: str, out_png: str) -> None:
     fig.tight_layout()
     fig.savefig(out_png, dpi=200)
     plt.close(fig)
-
 
 def plot_top_nodes(top_csv: str, out_png: str) -> None:
     rows = read_top_nodes(top_csv)[:10]

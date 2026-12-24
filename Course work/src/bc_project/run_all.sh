@@ -391,7 +391,7 @@ start_cpu_stat() {
 
     (
         while true; do
-            echo "=== $(date +%s) ==="
+            echo " $(date +%s) "
             grep -E '^cpu[0-9]+' /proc/stat
             sleep 1
         done
@@ -400,7 +400,7 @@ start_cpu_stat() {
 
     if [[ "$NEED_WORKERS" == "1" ]]; then
         for h in $WORKERS; do
-            ssh -o ConnectTimeout=5 "$h" "nohup bash -c 'while true; do echo \"=== \$(date +%s) ===\"; grep -E \"^cpu[0-9]+\" /proc/stat; sleep 1; done' > '$OUT_DIR_ABS/proc_stat_${h}.log' 2>&1 </dev/null &" >/dev/null 2>&1 || true
+            ssh -o ConnectTimeout=5 "$h" "nohup bash -c 'while true; do echo \" \$(date +%s) \"; grep -E \"^cpu[0-9]+\" /proc/stat; sleep 1; done' > '$OUT_DIR_ABS/proc_stat_${h}.log' 2>&1 </dev/null &" >/dev/null 2>&1 || true
         done
     fi
     STAT_ACTIVE=1
@@ -514,11 +514,11 @@ run_mpi_omp_cfg() {
     cooldown
 }
 
-echo "=== 0. План запуска ==="
+echo " 0. План запуска "
 echo "Режимы: seq=$RUN_SEQ, omp=$RUN_OMP, mpi-pure=$RUN_MPI_PURE, mpi=$RUN_MPI, hybrid=$RUN_HYBRID, plots-only=$PLOTS_ONLY | K=$K, repeats=$REPEATS, clean=$CLEAN_RUNS"
 
 if [[ "$PLOTS_ONLY" != "1" ]]; then
-    echo "=== 1. Проверка ресурсов узлов ==="
+    echo " 1. Проверка ресурсов узлов "
     echo "mgnt: $(nproc)"
     if [[ "$NEED_WORKERS" == "1" ]]; then
         for h in $WORKERS; do
@@ -529,7 +529,7 @@ if [[ "$PLOTS_ONLY" != "1" ]]; then
 fi
 
 if [[ "$BUILD_ENABLED" == "1" ]]; then
-    echo "=== 2. Сборка бинарных файлов ==="
+    echo " 2. Сборка бинарных файлов "
     rm -f "$WORKDIR/brandes_core.o"
     gcc -O3 -march=native -std=c11 -Wall -Wextra -c "$WORKDIR/brandes_core.c" -o "$WORKDIR/brandes_core.o"
 
@@ -552,7 +552,7 @@ if [[ "$BUILD_ENABLED" == "1" ]]; then
 fi
 
 if [[ "$NEED_WORKERS" == "1" && "$SYNC_ENABLED" == "1" ]]; then
-    echo "=== 3. Синхронизация исполняемых файлов и графа на рабочие узлы ==="
+    echo " 3. Синхронизация исполняемых файлов и графа на рабочие узлы"
     for h in $WORKERS; do
         ssh -o ConnectTimeout=5 "$h" "mkdir -p '$WORKDIR/data'"
         if [[ "$RUN_MPI_PURE" == "1" && -f "$MPI_PURE_BIN" ]]; then
@@ -572,7 +572,7 @@ if [[ "$CLEAN_RUNS" == "1" ]]; then
 fi
 
 if [[ "$WARMUP_K" -gt 0 && -x "$SEQ_BIN" ]]; then
-    echo "=== Прогрев перед серией замеров (K=$WARMUP_K) ==="
+    echo " Прогрев перед серией замеров (K=$WARMUP_K) "
     "$SEQ_BIN" "$GRAPH_ABS" "$WARMUP_K" /dev/null /dev/null /dev/null >/dev/null
     cooldown
 fi
@@ -580,7 +580,7 @@ fi
 start_cpu_stat
 
 if [[ "$RUN_SEQ" == "1" ]]; then
-    echo "=== 4. Эталонная последовательная версия (seq) ==="
+    echo " 4. Эталонная последовательная версия (seq) "
     prune_runs_csv "seq" "$K" 1 1
     for rep in $(seq 1 "$REPEATS"); do
         trace_arg="/dev/null"
@@ -596,7 +596,7 @@ if [[ "$RUN_SEQ" == "1" ]]; then
 fi
 
 if [[ "$RUN_OMP" == "1" ]]; then
-    echo "=== 5. Версия OpenMP (потоки: [$OMP_THREADS_LIST], повторов: $REPEATS) ==="
+    echo " 5. Версия OpenMP (потоки: [$OMP_THREADS_LIST], повторов: $REPEATS) "
     for t in $OMP_THREADS_LIST; do
         prune_runs_csv "omp" "$K" 1 "$t"
         for rep in $(seq 1 "$REPEATS"); do
@@ -617,21 +617,21 @@ if [[ "$RUN_OMP" == "1" ]]; then
 fi
 
 if [[ "$RUN_MPI_PURE" == "1" ]]; then
-    echo "=== 6. Отдельное исследование: чистый MPI без OpenMP (ранги: [$MPI_RANKS_LIST], повторов: $REPEATS) ==="
+    echo " 6. Отдельное исследование: чистый MPI без OpenMP (ранги: [$MPI_RANKS_LIST], повторов: $REPEATS) "
     for r in $MPI_RANKS_LIST; do
         run_mpi_pure_cfg "$r"
     done
 fi
 
 if [[ "$RUN_MPI" == "1" ]]; then
-    echo "=== 7. MPI через гибридную версию (OMP_NUM_THREADS=1; ранги: [$MPI_RANKS_LIST], повторов: $REPEATS) ==="
+    echo " 7. MPI через гибридную версию (OMP_NUM_THREADS=1; ранги: [$MPI_RANKS_LIST], повторов: $REPEATS) "
     for r in $MPI_RANKS_LIST; do
         run_mpi_omp_cfg "mpi+omp (t=1)" "$r" 1
     done
 fi
 
 if [[ "$RUN_HYBRID" == "1" ]]; then
-    echo "=== 8. Гибридная версия MPI+OpenMP (конфигурации: [$HYBRID_CONFIGS], повторов: $REPEATS) ==="
+    echo " 8. Гибридная версия MPI+OpenMP (конфигурации: [$HYBRID_CONFIGS], повторов: $REPEATS) "
     for cfg in $HYBRID_CONFIGS; do
         if [[ "$cfg" != *:* ]]; then
             echo "Ошибка: конфигурация '$cfg' должна иметь формат r:t (например, 2:2)" >&2
@@ -645,7 +645,7 @@ fi
 collect_cpu_stat
 
 if [[ "$PLOTS_ENABLED" == "1" ]]; then
-    echo "=== 9. Построение всех графиков и карт ==="
+    echo " 9. Построение всех графиков и карт "
 
     if [[ -f "$WORKDIR/plot_brandes.py" ]]; then
         runs_arg=""
